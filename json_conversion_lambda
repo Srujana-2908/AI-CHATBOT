@@ -1,0 +1,681 @@
+import json
+import boto3
+import os
+import logging
+import re
+
+# ----------------- LOGGER SETUP -----------------
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# ----------------- AWS CLIENTS -----------------
+sfn_client = boto3.client("stepfunctions", region_name="eu-central-1")
+
+bedrock_agent_runtime = boto3.client(
+    "bedrock-agent-runtime",
+    region_name="eu-central-1"
+)
+
+bedrock_runtime = boto3.client(
+    "bedrock-runtime",
+    region_name="eu-central-1"
+)
+
+ssm = boto3.client("ssm", region_name="eu-central-1")
+
+# ----------------- ENV VARIABLES -----------------
+STATE_MACHINE_ARN = os.environ["STATE_MACHINE_ARN"]
+KNOWLEDGE_BASE_ID = os.environ["KNOWLEDGE_BASE_ID"]
+
+# ----------------- BEDROCK GUARDRAIL -----------------
+GUARDRAIL_ID = os.environ["GUARDRAIL_ID"]
+GUARDRAIL_VERSION = os.environ.get("GUARDRAIL_VERSION", "1")
+
+# ----------------- REGION CONFIGURATION -----------------
+
+DEFAULT_REGION = "eu-central-1"
+DEFAULT_ENVIRONMENT = "PPD"
+# Add new regions here as needed
+AWS_REGIONS = {
+    "af-south-1",
+    "ap-east-1",
+    "ap-northeast-1",
+    "ap-northeast-2",
+    "ap-northeast-3",
+    "ap-south-1",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ca-central-1",
+    "eu-central-1",
+    "eu-central-2",
+    "eu-north-1",
+    "eu-south-1",
+    "eu-south-2",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-west-3",
+    "il-central-1",
+    "me-central-1",
+    "me-south-1",
+    "sa-east-1",
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2"
+}
+
+
+# ----------------- MAIN HANDLER -----------------
+def lambda_handler(event, context):
+    logger.info("🔹 JSON Conversion Lambda triggered")
+    logger.debug(f"📥 Full event: {json.dumps(event)}")
+
+    try:
+        body = event.get("body", "")
+        if isinstance(body, str):
+            try:
+                parsed_body = json.loads(body)
+            except json.JSONDecodeError:
+                parsed_body = {"action": "preview", "prompt": body.strip()}
+        elif isinstance(body, dict):
+            parsed_body = body
+        else:
+            parsed_body = {"action": "preview", "prompt": str(body).strip()}
+
+        action = parsed_body.get("action", "preview").lower()
+        prompt = parsed_body.get("prompt", "")
+        yaml_input = parsed_body.get("yaml", "")
+        stateful_id = parsed_body.get("stateful_id", "")
+
+        # ---------------------------------------------------------
+        # Determine deployment region and environment
+        # ---------------------------------------------------------
+        # PREVIEW: extract both values from the user's prompt.
+        # DEPLOY:  use the values sent by the frontend from the
+        #          preview response. Do NOT extract from prompt;
+        #          deploy requests do not contain the original prompt.
+        # ---------------------------------------------------------
+
+        if action == "preview":
+
+            target_region = extract_region_from_prompt(prompt)
+
+            target_environment = extract_environment_from_prompt(prompt)
+
+        else:
+
+            target_region = parsed_body.get(
+                "region",
+                DEFAULT_REGION
+            )
+
+            target_environment = parsed_body.get(
+                "environment",
+                DEFAULT_ENVIRONMENT
+            )
+
+            if not target_region:
+                target_region = DEFAULT_REGION
+
+            if not target_environment:
+                target_environment = DEFAULT_ENVIRONMENT
+
+        logger.info(
+            f"🌍 Preview deployment region: {target_region}"
+        )
+
+        logger.info(
+            f"🏢 Preview deployment environment: {target_environment}"
+        )
+
+        # ---------- ACTION: PREVIEW ----------
+        if action == "preview":
+
+            if not prompt:
+                return _response(
+                    400,
+                    {"error": "Missing prompt for preview"}
+                )
+
+            # ---------------------------------------------------------
+            # APPLY BEDROCK GUARDRAIL
+            # ---------------------------------------------------------
+
+            guardrail_result = apply_input_guardrail(prompt)
+
+            if not guardrail_result["allowed"]:
+
+                logger.warning(
+                    "🚫 Request blocked by Bedrock Guardrail"
+                )
+
+                return _response(
+                    400,
+                    {
+                        "status": "BLOCKED",
+                        "message": guardrail_result["message"]
+                    }
+                )
+
+            logger.info(
+                "✅ Prompt passed Guardrail. "
+                "Proceeding to FCA Knowledge Base."
+            )
+
+            # ---------------------------------------------------------
+            # FCA KNOWLEDGE BASE + CLAUDE
+            # ---------------------------------------------------------
+
+            yaml_output = generate_yaml(
+                prompt,
+                target_region,
+                target_environment
+            )
+
+            stateful_id = get_next_stateful_id()
+
+            return _response(
+                200,
+                {
+                    "yaml": yaml_output,
+                    "stateful_id": stateful_id,
+                    "region": target_region,
+                    "environment": target_environment
+                }
+            )
+
+        # ---------- ACTION: DEPLOY ----------
+        elif action == "deploy":
+
+            if not yaml_input:
+                return _response(
+                    400,
+                    {"error": "Missing YAML for deployment"}
+                )
+
+            if not stateful_id:
+                return _response(
+                    400,
+                    {"error": "Missing stateful_id for deployment"}
+                )
+
+            # ---------------------------------------------------------
+            # Region must come from the preview response/frontend.
+            # If somehow it is missing, use the default region.
+            # ---------------------------------------------------------
+            if not target_region:
+                target_region = DEFAULT_REGION
+            # ---------------------------------------------------------
+            # Environment fallback
+            # If frontend does not send environment, use PPD.
+            # ---------------------------------------------------------
+
+            if not target_environment:
+                target_environment = DEFAULT_ENVIRONMENT
+
+            target_environment = str(
+                target_environment
+            ).strip().upper()
+
+            # Normalize PREPROD / PRE-PROD to PPD
+
+            if target_environment in ["PREPROD", "PRE-PROD"]:
+                target_environment = "PPD"
+
+            # ---------------------------------------------------------
+            # Validate environment
+            # ---------------------------------------------------------
+
+            if target_environment not in ["PPD", "PROD"]:
+                return _response(
+                    400,
+                    {
+                        "error": (
+                            f"Invalid environment: {target_environment}. "
+                            f"Supported environments: PPD, PROD"
+                        )
+                    }
+                )
+
+            logger.info(
+                f"🏢 Deployment target environment: "
+                f"{target_environment}"
+            )
+            # Validate region
+            if target_region not in AWS_REGIONS:
+                return _response(
+                    400,
+                    {
+                        "error": f"Invalid AWS region: {target_region}"
+                    }
+                )
+
+            logger.info(
+                f"🌍 Deployment target region: {target_region}"
+            )
+
+            sfn_input = {
+                "body": {
+                    "yaml": yaml_input,
+                    "stateful_id": stateful_id,
+                    "region": target_region,
+                    "environment": target_environment
+                }
+            }
+
+            execution = sfn_client.start_execution(
+                stateMachineArn=STATE_MACHINE_ARN,
+                input=json.dumps(sfn_input)
+            )
+
+            return _response(200, {
+                "message": "Deployment started successfully.",
+                "executionArn": execution["executionArn"],
+                "stateful_id": stateful_id
+            })
+
+        else:
+            return _response(400, {"error": "Invalid action. Use 'preview' or 'deploy'."})
+
+    except Exception as e:
+        logger.error(f"❌ ERROR in JSON Conversion Lambda: {str(e)}", exc_info=True)
+        return _response(500, {"error": str(e)})
+
+def extract_region_from_prompt(prompt: str) -> str:
+    """
+    Extract AWS region from the user's prompt.
+
+    Examples:
+
+    Create an SQS queue in us-east-1
+        -> us-east-1
+
+    Create an S3 bucket in eu-west-1
+        -> eu-west-1
+
+    Create an SQS queue
+        -> eu-central-1
+    """
+
+    if not prompt:
+        logger.info(
+            f"🌍 No prompt region found. "
+            f"Using default region: {DEFAULT_REGION}"
+        )
+        return DEFAULT_REGION
+
+    # Match AWS region names such as:
+    # us-east-1
+    # eu-central-1
+    # ap-south-1
+    region_pattern = r'\b([a-z]{2}(?:-[a-z0-9]+)+-\d+)\b'
+
+    matches = re.findall(
+        region_pattern,
+        prompt.lower()
+    )
+
+    for region in matches:
+        if region in AWS_REGIONS:
+            logger.info(
+                f"🌍 Region detected from prompt: {region}"
+            )
+            return region
+
+    logger.info(
+        f"🌍 No valid AWS region specified in prompt. "
+        f"Using default region: {DEFAULT_REGION}"
+    )
+
+    return DEFAULT_REGION
+
+
+def extract_environment_from_prompt(prompt: str) -> str:
+    """
+    Extract deployment environment from the user's prompt.
+
+    Supported:
+        PROD
+        PPD
+        PREPROD
+        PRE-PROD
+
+    If no environment is specified:
+        Default to PPD
+    """
+
+    if not prompt:
+        logger.info(
+            f"🏢 No environment found. "
+            f"Using default environment: {DEFAULT_ENVIRONMENT}"
+        )
+        return DEFAULT_ENVIRONMENT
+
+    prompt_upper = prompt.upper()
+
+    # ---------------------------------------------------------
+    # IMPORTANT:
+    # Check PRE-PROD / PREPROD BEFORE PROD
+    # ---------------------------------------------------------
+
+    if re.search(r"\bPRE[- ]?PROD\b", prompt_upper):
+        logger.info("🏢 Environment detected: PPD (PRE-PROD)")
+        return "PPD"
+
+    # ---------------------------------------------------------
+    # PPD
+    # ---------------------------------------------------------
+
+    if re.search(r"\bPPD\b", prompt_upper):
+        logger.info("🏢 Environment detected: PPD")
+        return "PPD"
+
+    # ---------------------------------------------------------
+    # PROD
+    # ---------------------------------------------------------
+
+    if re.search(r"\bPROD\b", prompt_upper):
+        logger.info("🏢 Environment detected: PROD")
+        return "PROD"
+
+    # ---------------------------------------------------------
+    # No environment specified
+    # ---------------------------------------------------------
+
+    logger.info(
+        f"🏢 No environment specified. "
+        f"Using default environment: {DEFAULT_ENVIRONMENT}"
+    )
+
+    return DEFAULT_ENVIRONMENT
+
+
+def get_next_stateful_id():
+    param_name = "/genai/stateful_id_counter"
+    try:
+        response = ssm.get_parameter(Name=param_name)
+        current_value = int(response["Parameter"]["Value"])
+    except ssm.exceptions.ParameterNotFound:
+        logger.info("🔹 Initializing SSM parameter for stateful ID counter.")
+        current_value = 0
+        ssm.put_parameter(Name=param_name, Value="0", Type="String")
+
+    next_value = current_value + 1
+
+    ssm.put_parameter(
+        Name=param_name,
+        Value=str(next_value),
+        Type="String",
+        Overwrite=True
+    )
+
+    new_id = f"GENAI-STACK-{next_value:05d}"
+    logger.info(f"🆕 Generated new stateful ID: {new_id}")
+    return new_id
+
+
+# -------------------------------------------------------------------
+# ----------------- BEDROCK GUARDRAIL -------------------------------
+# -------------------------------------------------------------------
+
+def apply_input_guardrail(prompt: str) -> dict:
+
+    logger.info("🛡️ Applying Bedrock Guardrail to user prompt")
+    logger.info("========== GUARDRAIL DEBUG ==========")
+    logger.info(f"GUARDRAIL_ID = {GUARDRAIL_ID}")
+    logger.info(f"GUARDRAIL_VERSION = {GUARDRAIL_VERSION}")
+    logger.info(f"BEDROCK_REGION = {DEFAULT_REGION}")
+    logger.info("====================================")
+
+
+    try:
+
+        response = bedrock_runtime.apply_guardrail(
+            guardrailIdentifier=GUARDRAIL_ID,
+            guardrailVersion=GUARDRAIL_VERSION,
+            source="INPUT",
+            content=[
+                {
+                    "text": {
+                        "text": prompt
+                    }
+                }
+            ]
+        )
+
+        action = response.get("action", "")
+
+        logger.info(
+            f"🛡️ Bedrock Guardrail action: {action}"
+        )
+
+        # ---------------------------------------------------------
+        # BLOCKED
+        # ---------------------------------------------------------
+
+        if action == "GUARDRAIL_INTERVENED":
+
+            logger.warning(
+                "🚫 User prompt blocked by Bedrock Guardrail"
+            )
+
+            return {
+                "allowed": False,
+                "message": (
+                    "Your request was blocked by the "
+                    "InfraBot security guardrail."
+                )
+            }
+
+        # ---------------------------------------------------------
+        # ALLOWED
+        # ---------------------------------------------------------
+
+        logger.info(
+            "✅ User prompt passed Bedrock Guardrail"
+        )
+
+        return {
+            "allowed": True,
+            "message": "Prompt passed guardrail"
+        }
+
+    except Exception as e:
+
+        logger.error(
+            f"❌ Bedrock Guardrail failed: {str(e)}",
+            exc_info=True
+        )
+
+        raise
+
+
+# -------------------------------------------------------------------
+# ----------------- BEDROCK GENERATION -------------------------------
+# -------------------------------------------------------------------
+# -------------------------------------------------------------------
+# ----------------- KNOWLEDGE BASE GENERATION ------------------------
+# -------------------------------------------------------------------
+
+def generate_yaml(
+    prompt: str,
+    target_region: str,
+    target_environment: str
+) -> str:
+
+    logger.info("🔹 Calling Amazon Bedrock Knowledge Base")
+
+    # Add deployment context to the query.
+    #
+    # The Knowledge Base prompt is responsible for:
+    # - infrastructure rules
+    # - security rules
+    # - resource naming rules
+    # - CloudFormation rules
+    # - environment rules
+    # - YAML generation rules
+    #
+    # Lambda only supplies the user's request and deployment context.
+
+    kb_query = f"""
+User request:
+{prompt}
+
+Target AWS deployment environment:
+{target_environment}
+
+Target AWS deployment region:
+{target_region}
+
+The application has already determined the deployment
+environment and deployment region.
+
+Do not change or override the deployment environment.
+
+Do not change or override the deployment region.
+"""
+
+    try:
+
+        response = bedrock_agent_runtime.retrieve_and_generate(
+            input={
+                "text": kb_query
+            },
+            retrieveAndGenerateConfiguration={
+                "type": "KNOWLEDGE_BASE",
+                "knowledgeBaseConfiguration": {
+                    "knowledgeBaseId": KNOWLEDGE_BASE_ID,
+                    "modelArn": os.environ["KB_MODEL_ARN"],
+                    "orchestrationConfiguration": {
+                        "promptTemplate": {
+                            "textPromptTemplate": """
+You are an AWS infrastructure assistant.
+
+Determine what information needs to be retrieved from the
+Knowledge Base to answer the user's request.
+
+User query:
+$query$
+
+Conversation history:
+$conversation_history$
+
+$output_format_instructions$
+
+Use the user query to create the appropriate retrieval query.
+"""
+                        }
+                    },
+                    "generationConfiguration": {
+                        "promptTemplate": {
+                            "textPromptTemplate": """
+You are an AWS infrastructure generator.
+
+Use the information retrieved from the Knowledge Base
+to answer the user's request.
+
+User query:
+$query$
+
+Retrieved Knowledge Base information:
+$search_results$
+
+Generate the required AWS CloudFormation YAML.
+
+The deployment environment and AWS region supplied by the
+application are authoritative.
+
+Do not change the deployment environment.
+
+Do not change the AWS region.
+
+Return only the CloudFormation YAML.
+Do not return explanations.
+Do not return Markdown code fences.
+
+$output_format_instructions$
+"""
+                        }
+                    },
+                    "retrievalConfiguration": {
+                        "vectorSearchConfiguration": {
+                            "numberOfResults": 5
+                        }
+                    }
+                }
+            }
+        )
+
+        logger.info("✅ Knowledge Base response received")
+
+        output_text = (
+            response
+            .get("output", {})
+            .get("text", "")
+            .strip()
+        )
+
+        if not output_text:
+            raise Exception(
+                "Knowledge Base returned an empty response."
+            )
+
+        logger.info(
+            f"📄 Knowledge Base generated response length: "
+            f"{len(output_text)}"
+        )
+
+        # Remove markdown code fences if Claude returns them.
+        yaml_output = extract_yaml(output_text)
+
+        return yaml_output
+
+    except Exception as e:
+
+        logger.error(
+            f"❌ Knowledge Base generation failed: {str(e)}",
+            exc_info=True
+        )
+
+        raise
+
+
+def extract_yaml(text: str) -> str:
+    match = re.search(r"```(?:yaml)?(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    extracted = match.group(1).strip() if match else text.strip()
+    return re.sub(r"^\s*---\s*|\s*---\s*$", "", extracted).strip()
+
+
+def remove_tags_from_yaml(yaml_text: str) -> str:
+    lines = yaml_text.splitlines()
+    result = []
+
+    skip = False
+    base_indent = None
+
+    for line in lines:
+        if re.match(r'^\s*Tags\s*:', line):
+            skip = True
+            base_indent = len(line) - len(line.lstrip())
+            continue
+
+        if skip:
+            current_indent = len(line) - len(line.lstrip())
+            if line.strip() == "" or current_indent > base_indent:
+                continue
+            skip = False
+
+        result.append(line)
+
+    return "\n".join(result)
+
+
+def _response(status, body):
+    return {
+        "statusCode": status,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*"
+        },
+        "body": json.dumps(body)
+    }
