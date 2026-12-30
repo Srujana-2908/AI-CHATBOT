@@ -1,0 +1,211 @@
+
+import os
+import json
+import logging
+import boto3
+
+from urllib.parse import urlencode, urlsplit
+from botocore.auth import SigV4QueryAuth
+from botocore.awsrequest import AWSRequest
+
+# ----------------------------------------
+# Logging Configuration
+# ----------------------------------------
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# ----------------------------------------
+# Environment Configuration
+# ----------------------------------------
+REGION = os.environ.get(
+    "TRANSCRIBE_REGION", "eu-central-1"
+)
+
+LANGUAGE = os.environ.get(
+    "TRANSCRIBE_LANGUAGE", "en-IN"
+)
+
+VOCABULARY = os.environ.get(
+    "TRANSCRIBE_VOCABULARY",
+    "infrabot-aws-vocabulary"
+)
+
+ORIGIN = os.environ.get(
+    "ALLOWED_ORIGIN",
+    "https://d36uwvr1jnnc3e.cloudfront.net"
+).rstrip("/")
+
+# ----------------------------------------
+# Generate Signed WebSocket URL
+# ----------------------------------------
+def signed_url():
+
+    logger.info("Generating Transcribe WebSocket URL")
+    logger.info("Region: %s", REGION)
+    logger.info("Language: %s", LANGUAGE)
+    logger.info("Vocabulary: %s", VOCABULARY)
+
+    # Retrieve current Lambda execution role credentials
+    session = boto3.Session()
+    credential_provider = session.get_credentials()
+
+    if credential_provider is None:
+        raise RuntimeError("AWS credentials not available")
+
+    credentials = credential_provider.get_frozen_credentials()
+
+    if not credentials.access_key or not credentials.secret_key:
+        raise RuntimeError("AWS credentials are incomplete")
+
+    if not credentials.token:
+        raise RuntimeError("AWS session token is missing")
+
+    logger.info(
+        "Credential provider: %s",
+        credential_provider.method
+    )
+
+    logger.info("AWS session token available: True")
+
+    # Amazon Transcribe streaming endpoint
+    host = (
+        f"transcribestreaming."
+        f"{REGION}.amazonaws.com:8443"
+    )
+
+    endpoint = (
+        f"https://{host}"
+        "/stream-transcription-websocket"
+    )
+
+    # Transcription parameters
+    params = {
+        "language-code": LANGUAGE,
+        "media-encoding": "pcm",
+        "sample-rate": "16000"
+    }
+
+    if VOCABULARY:
+        params["vocabulary-name"] = VOCABULARY
+
+    request_url = endpoint + "?" + urlencode(params)
+
+    # Create AWS request
+    request = AWSRequest(
+        method="GET",
+        url=request_url,
+        headers={
+            "Host": host
+        }
+    )
+
+    # Generate SigV4 authentication
+    signer = SigV4QueryAuth(
+        credentials,
+        "transcribe",
+        REGION,
+        expires=60
+    )
+
+    signer.add_auth(request)
+
+    # Convert HTTPS URL to WebSocket URL
+    websocket_url = request.url.replace(
+        "https://",
+        "wss://",
+        1
+    )
+
+    # Validate required signing parameters
+    query = urlsplit(websocket_url).query
+
+    required_params = [
+        "X-Amz-Credential=",
+        "X-Amz-Security-Token=",
+        "X-Amz-Signature=",
+        "X-Amz-Date=",
+        "X-Amz-Expires="
+    ]
+
+    for param in required_params:
+        if param not in query:
+            raise RuntimeError(
+                f"Missing signing parameter: {param}"
+            )
+
+    logger.info(
+        "Transcribe WebSocket URL generated successfully"
+    )
+
+    # Never log the signed URL or security token
+    return websocket_url
+
+
+# ----------------------------------------
+# Lambda Handler
+# ----------------------------------------
+def lambda_handler(event, context):
+
+    headers = {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": ORIGIN,
+        "Access-Control-Allow-Headers":
+            "Content-Type,Authorization",
+        "Access-Control-Allow-Methods":
+            "POST,OPTIONS"
+    }
+
+    def response(code, body):
+        return {
+            "statusCode": code,
+            "headers": headers,
+            "body": json.dumps(body)
+        }
+
+    rc = event.get("requestContext") or {}
+
+    method = (
+        event.get("httpMethod")
+        or (rc.get("http") or {}).get("method")
+    )
+
+    logger.info("Received HTTP method: %s", method)
+
+    # Handle CORS preflight request
+    if method == "OPTIONS":
+        return response(200, {})
+
+    if method != "POST":
+        return response(
+            405,
+            {"error": "Method not allowed"}
+        )
+
+    # Authentication is handled through external
+    # network restrictions for this POC.
+    # Do not expose this endpoint publicly.
+
+    try:
+
+        url = signed_url()
+
+        return response(
+            200,
+            {"url": url}
+        )
+
+    except Exception as exc:
+
+        logger.error(
+            "Transcribe URL signing failed: %s",
+            type(exc).__name__
+        )
+
+        return response(
+            500,
+            {
+                "error":
+                    "Unable to start transcription"
+            }
+        )
