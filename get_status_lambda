@@ -1,0 +1,169 @@
+import boto3
+import json
+import os
+import logging
+
+# -----------------------------
+# Logging Configuration
+# -----------------------------
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# -----------------------------
+# Environment Configuration
+# -----------------------------
+AWS_REGION = os.environ.get("AWS_REGION", "eu-central-1")
+SECRET_ARN = os.environ["SECRET_ARN"]
+CLUSTER_ARN = os.environ["CLUSTER_ARN"]
+DB_NAME = os.environ.get("DB_NAME", "INFRAPOC")
+
+logger.info(
+    f"Lambda initialized with configuration: "
+    f"AWS_REGION={AWS_REGION}, DB_NAME={DB_NAME}"
+)
+
+# -----------------------------
+# AWS Clients
+# -----------------------------
+rds_data = boto3.client("rds-data", region_name=AWS_REGION)
+
+
+# -----------------------------
+# Helper: Parse Input Event
+# -----------------------------
+def _parse_event(event):
+    """
+    Extract 'stateful_id' from various input formats.
+    Handles:
+      - API Gateway events (body as string or JSON)
+      - Direct Lambda test events
+      - Query string parameters
+    """
+    logger.info(f"[STEP 1] Received raw event: {json.dumps(event)}")
+    body = {}
+
+    if "body" in event and event["body"]:
+        try:
+            body = json.loads(event["body"])
+            logger.info(f"[STEP 1.1] Parsed single-layer JSON body successfully: {body}")
+        except Exception:
+            try:
+                body = json.loads(json.loads(event["body"]))
+                logger.info(f"[STEP 1.2] Parsed double-wrapped JSON body successfully: {body}")
+            except Exception:
+                body = {"stateful_id": str(event["body"]).strip()}
+                logger.warning(f"[STEP 1.3] Using fallback: raw body converted to string -> {body}")
+    elif "queryStringParameters" in event and event["queryStringParameters"]:
+        body = event["queryStringParameters"]
+        logger.info(f"[STEP 1.4] Extracted from queryStringParameters: {body}")
+    else:
+        body = event
+        logger.info(f"[STEP 1.5] Using event directly (no 'body' field): {body}")
+
+    return body
+
+
+# -----------------------------
+# Lambda Handler
+# -----------------------------
+def lambda_handler(event, context):
+    logger.info("========== Lambda Execution Started ==========")
+    try:
+        # STEP 1: Parse event
+        body = _parse_event(event)
+        logger.info(f"[STEP 2] Parsed body content: {body}")
+
+        # STEP 2: Validate input
+        stateful_id = body.get("stateful_id", "").strip()
+        if not stateful_id:
+            logger.warning("[STEP 3] Missing 'stateful_id' in request.")
+            return _response(400, {"error": "stateful_id required"})
+
+        logger.info(f"[STEP 3] Extracted stateful_id: '{stateful_id}'")
+
+        # STEP 3: Fetch record from database
+        logger.info(f"[STEP 4] Querying database for stateful_id='{stateful_id}'")
+        record = _fetch_stack_status(stateful_id)
+
+        if not record:
+            logger.warning(f"[STEP 5] No record found in database for stateful_id: '{stateful_id}'")
+            return _response(404, {"message": f"No record found for {stateful_id}"})
+
+        logger.info(f"[STEP 6] Record successfully fetched: {json.dumps(record)}")
+
+        # STEP 4: Return successful response
+        logger.info("[STEP 7] Returning successful response to client.")
+        return _response(200, {"stack_details": record})
+
+    except Exception as e:
+        logger.error(f"[ERROR] Unexpected error occurred: {str(e)}", exc_info=True)
+        return _response(500, {"error": str(e)})
+
+    finally:
+        logger.info("========== Lambda Execution Completed ==========")
+
+
+# -----------------------------
+# Helper: Fetch Stack Details
+# -----------------------------
+def _fetch_stack_status(stateful_id):
+    """
+    Fetch stack details from RDS database using stateful_id.
+    """
+    sql = """
+        SELECT stateful_id, stack_name, stack_status, stack_description
+        FROM resource_mapping
+        WHERE LOWER(stateful_id) = LOWER(:id)
+    """
+
+    logger.info(f"[DB QUERY] SQL to execute:\n{sql.strip()}")
+    logger.info(f"[DB QUERY PARAM] stateful_id='{stateful_id}'")
+
+    try:
+        resp = rds_data.execute_statement(
+            secretArn=SECRET_ARN,
+            resourceArn=CLUSTER_ARN,
+            database=DB_NAME,
+            sql=sql,
+            parameters=[{"name": "id", "value": {"stringValue": stateful_id}}],
+        )
+        logger.info(f"[DB RESPONSE] Raw response: {json.dumps(resp)}")
+    except Exception as e:
+        logger.error(f"[DB ERROR] Failed to execute SQL: {str(e)}", exc_info=True)
+        return None
+
+    records = resp.get("records", [])
+    if not records:
+        logger.info(f"[DB INFO] No records found for stateful_id='{stateful_id}'")
+        return None
+
+    rec = records[0]
+    result = {
+        "stateful_id": rec[0]["stringValue"],
+        "stack_name": rec[1]["stringValue"],
+        "stack_status": rec[2]["stringValue"],
+        "stack_description": rec[3]["stringValue"] if len(rec) > 3 else None,
+    }
+
+    logger.info(f"[DB RESULT] Parsed record: {result}")
+    return result
+
+
+# -----------------------------
+# Helper: Construct HTTP Response (with CORS)
+# -----------------------------
+def _response(status, body):
+    logger.info(f"[RESPONSE] HTTP {status} -> {body}")
+
+    return {
+        "statusCode": status,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "https://d36uwvr1jnnc3e.cloudfront.net",
+            "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type,Authorization",
+        },
+        "isBase64Encoded": False,
+        "body": json.dumps(body),
+    }
