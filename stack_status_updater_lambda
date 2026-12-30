@@ -1,0 +1,692 @@
+import boto3
+import os
+import logging
+import json
+import re
+import base64
+import urllib.request
+import urllib.error
+
+# ---------------- Logger Setup ----------------
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# ---------------- AWS Clients ----------------
+# ---------------- AWS Clients ----------------
+rds_data = boto3.client("rds-data", region_name="eu-central-1")
+sts_client = boto3.client("sts")
+
+DEFAULT_REGION = "eu-central-1"
+DEFAULT_ENVIRONMENT = "PPD"
+
+# -------------------------------------------------------
+# Cross-account deployment role mapping
+# -------------------------------------------------------
+
+ENVIRONMENT_ROLE_MAP = {
+    "PROD": "arn:aws:iam::616613568484:role/trust-policy-prod",
+    "PPD": "arn:aws:iam::841291678909:role/trust-policy-ppd"
+}
+# ---------------- Environment Variables ----------------
+SECRET_ARN = os.environ["SECRET_ARN"]
+CLUSTER_ARN = os.environ["CLUSTER_ARN"]
+DB_NAME = os.environ.get("DB_NAME", "INFRAPOC")
+
+# ---------------- GitHub configuration ----------------
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_OWNER = os.environ["GITHUB_OWNER"]
+GITHUB_REPO = os.environ["GITHUB_REPO"]
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
+
+
+# -------------------------------------------------------
+# Helper – removes stack ARN + SDK noise
+# -------------------------------------------------------
+def clean_cf_reason(reason: str) -> str:
+    if not reason:
+        return reason
+
+    reason = re.sub(
+        r"\s+in stack arn:aws:cloudformation:.*$",
+        "",
+        reason
+    )
+
+    reason = re.sub(r"\s*\(Service:.*$", "", reason)
+
+    return reason.strip().rstrip('"')
+def get_target_cf_client(environment, target_region):
+    """
+    Assume the deployment role for the requested environment
+    and return a CloudFormation client for the target region.
+    """
+
+    environment = (
+        str(environment or DEFAULT_ENVIRONMENT)
+        .strip()
+        .upper()
+    )
+
+    # Normalize PREPROD / PRE-PROD to PPD
+    if environment in ["PREPROD", "PRE-PROD"]:
+        environment = "PPD"
+
+    if environment not in ENVIRONMENT_ROLE_MAP:
+        raise ValueError(
+            f"Unsupported environment: {environment}. "
+            f"Supported environments: {list(ENVIRONMENT_ROLE_MAP.keys())}"
+        )
+
+    role_arn = ENVIRONMENT_ROLE_MAP[environment]
+
+    logger.info(
+        f"🔐 Assuming deployment role for environment: "
+        f"{environment}"
+    )
+
+    logger.info(
+        f"🔐 Role ARN: {role_arn}"
+    )
+
+    assumed_role = sts_client.assume_role(
+        RoleArn=role_arn,
+        RoleSessionName=f"InfraBotStatus-{environment}"
+    )
+
+    credentials = assumed_role["Credentials"]
+
+    logger.info(
+        f"✅ Successfully assumed role for {environment}"
+    )
+
+    return boto3.client(
+        "cloudformation",
+        region_name=target_region,
+        aws_access_key_id=credentials["AccessKeyId"],
+        aws_secret_access_key=credentials["SecretAccessKey"],
+        aws_session_token=credentials["SessionToken"]
+    )
+def lambda_handler(event, context):
+
+    logger.info("🔹 stack_status_updater Lambda triggered")
+    logger.info(f"📥 Incoming event: {json.dumps(event)}")
+
+    final_update = event.get("finalUpdate", False)
+
+    try:
+
+        # ============================================================
+        # Extract stack information
+        # ============================================================
+
+        stack_info = extract_stack_info(event)
+
+        logger.info(
+            f"✅ Extracted stack info: {json.dumps(stack_info)}"
+        )
+
+        # ============================================================
+        # Extract target AWS region
+        # ============================================================
+
+        target_region = (
+            event.get("region")
+            or stack_info.get("region")
+            or DEFAULT_REGION
+        )
+        # ============================================================
+        # Extract target AWS environment
+        # ============================================================
+
+        target_environment = (
+            event.get("environment")
+            or stack_info.get("environment")
+            or DEFAULT_ENVIRONMENT
+        )
+
+        target_environment = str(
+            target_environment
+        ).strip().upper()
+
+        # Normalize PREPROD / PRE-PROD
+        if target_environment in ["PREPROD", "PRE-PROD"]:
+            target_environment = "PPD"
+
+        logger.info(
+            f"🏢 Target environment: {target_environment}"
+        )
+
+        logger.info(
+            f"🌍 Target CloudFormation region: {target_region}"
+        )
+
+        # ============================================================
+        # Create CloudFormation client using target account role
+        # ============================================================
+
+        cf_client = get_target_cf_client(
+            target_environment,
+            target_region
+        )
+
+        # ============================================================
+        # Extract stateful ID
+        # ============================================================
+
+        stateful_id = stack_info.get("stateful_id")
+
+        if not stateful_id:
+            raise ValueError(
+                "Missing 'stateful_id' in input"
+            )
+
+        # ============================================================
+        # Fetch CloudFormation stack
+        # ============================================================
+
+        logger.info(
+            f"🔍 Fetching CloudFormation stack details "
+            f"for stack_id: {stateful_id} "
+            f"in region: {target_region}"
+        )
+
+        stack_data = cf_client.describe_stacks(
+            StackName=stateful_id
+        )["Stacks"][0]
+
+        resources = cf_client.describe_stack_resources(
+            StackName=stateful_id
+        )["StackResources"]
+
+        # ============================================================
+        # Determine AWS services
+        # ============================================================
+
+        if resources:
+
+            aws_services = list(
+                {
+                    res["ResourceType"].split("::")[1]
+                    for res in resources
+                    if "ResourceType" in res
+                }
+            )
+
+            aws_service = ", ".join(
+                sorted(aws_services)
+            )
+
+        else:
+            aws_service = "UNKNOWN"
+
+        # ============================================================
+        # Determine stack status
+        # ============================================================
+
+        stack_status = stack_data["StackStatus"]
+
+        if stack_status in [
+            "ROLLBACK_IN_PROGRESS",
+            "ROLLBACK_COMPLETE",
+            "ROLLBACK_FAILED"
+        ]:
+
+            logger.info(
+                f"⚠️ Stack in rollback/failure state "
+                f"({stack_status}) — treating as CREATE_FAILED"
+            )
+
+            normalized_status = "CREATE_FAILED"
+            is_terminal = True
+
+        else:
+
+            normalized_status = stack_status
+            is_terminal = False
+
+        # ============================================================
+        # Creation time
+        # ============================================================
+
+        created_at = stack_data[
+            "CreationTime"
+        ].strftime("%Y-%m-%d %H:%M:%S")
+
+        # ============================================================
+        # Determine stack description
+        # ============================================================
+
+        stack_description = None
+
+        if normalized_status == "CREATE_FAILED":
+
+            logger.info(
+                "🔍 Fetching failure reason from stack events..."
+            )
+
+            try:
+
+                events = cf_client.describe_stack_events(
+                    StackName=stateful_id
+                )["StackEvents"]
+
+                events.sort(
+                    key=lambda e: e["Timestamp"],
+                    reverse=True
+                )
+
+                desired_failure_status = None
+
+                if stack_status == "ROLLBACK_COMPLETE":
+                    desired_failure_status = "CREATE_FAILED"
+
+                elif stack_status == "ROLLBACK_FAILED":
+                    desired_failure_status = "DELETE_FAILED"
+
+                if desired_failure_status:
+
+                    failure_event = next(
+                        (
+                            e for e in events
+                            if e.get("ResourceStatus")
+                            == desired_failure_status
+                        ),
+                        None
+                    )
+
+                    if not failure_event:
+
+                        failure_event = next(
+                            (
+                                e for e in events
+                                if desired_failure_status
+                                in e.get(
+                                    "ResourceStatus",
+                                    ""
+                                )
+                                and e.get(
+                                    "LogicalResourceId"
+                                ) != stateful_id
+                            ),
+                            None
+                        )
+
+                else:
+
+                    failure_event = next(
+                        (
+                            e for e in events
+                            if "FAILED"
+                            in e.get(
+                                "ResourceStatus",
+                                ""
+                            )
+                        ),
+                        None
+                    )
+
+                if failure_event:
+
+                    resource = failure_event.get(
+                        "LogicalResourceId",
+                        "UNKNOWN_RESOURCE"
+                    )
+
+                    raw_reason = failure_event.get(
+                        "ResourceStatusReason",
+                        "Unknown failure reason"
+                    )
+
+                    cleaned_reason = clean_cf_reason(
+                        raw_reason
+                    )
+
+                    stack_description = (
+                        f"{resource}: {cleaned_reason}"
+                    )
+
+                else:
+
+                    raw_reason = stack_data.get(
+                        "StackStatusReason",
+                        "Failed to retrieve error details."
+                    )
+
+                    stack_description = clean_cf_reason(
+                        raw_reason
+                    )
+
+            except Exception as err:
+
+                logger.warning(
+                    f"⚠️ Unable to fetch failure reason: {err}"
+                )
+
+                stack_description = (
+                    "Failed to retrieve error details."
+                )
+
+        elif normalized_status == "CREATE_COMPLETE":
+
+            stack_description = "CREATE_COMPLETE"
+
+        else:
+
+            stack_description = (
+                f"In Progress: {stack_status}"
+            )
+
+        # ============================================================
+        # Logging
+        # ============================================================
+
+        logger.info(
+            f"✅ Stack details -> "
+            f"stateful_id: {stateful_id}, "
+            f"services: {aws_service}, "
+            f"Status: {normalized_status}, "
+            f"CreatedAt: {created_at}, "
+            f"Region: {target_region}, "
+            f"Description: {stack_description}"
+        )
+
+        # ============================================================
+        # GitHub update — ONLY ON CREATE_COMPLETE
+        # ============================================================
+
+        if normalized_status == "CREATE_COMPLETE":
+
+            logger.info(
+                "📦 Stack CREATE_COMPLETE — "
+                "storing template in GitHub"
+            )
+
+            template_response = cf_client.get_template(
+                StackName=stateful_id,
+                TemplateStage="Original"
+            )
+
+            template_body = template_response.get(
+                "TemplateBody"
+            )
+
+            if isinstance(template_body, dict):
+
+                template_body = json.dumps(
+                    template_body,
+                    indent=2
+                )
+
+            file_path = f"{stateful_id}.yaml"
+
+            commit_to_github(
+                path=file_path,
+                content=template_body,
+                message=(
+                    f"CloudFormation template stored | "
+                    f"{stateful_id}"
+                )
+            )
+
+            verify_github_file(file_path)
+
+        else:
+
+            logger.info(
+                f"ℹ️ Stack status is {normalized_status} "
+                "— skipping GitHub update"
+            )
+
+        # ============================================================
+        # Update DB
+        # ============================================================
+
+        if final_update or is_terminal:
+
+            select_sql = """
+                SELECT COUNT(*) AS count
+                FROM resource_mapping
+                WHERE stateful_id = :stateful_id
+            """
+
+            select_response = rds_data.execute_statement(
+                secretArn=SECRET_ARN,
+                resourceArn=CLUSTER_ARN,
+                database=DB_NAME,
+                sql=select_sql,
+                parameters=[
+                    {
+                        "name": "stateful_id",
+                        "value": {
+                            "stringValue": stateful_id
+                        }
+                    }
+                ]
+            )
+
+            record_count = (
+                select_response["records"][0][0]["longValue"]
+            )
+
+            logger.info(
+                f"📊 Existing records found: {record_count}"
+            )
+
+            if record_count == 0:
+
+                sql = """
+                    INSERT INTO resource_mapping
+                    (
+                        stateful_id,
+                        stack_name,
+                        created_at,
+                        stack_status,
+                        stack_description
+                    )
+                    VALUES
+                    (
+                        :stateful_id,
+                        :stack_name,
+                        :created_at,
+                        :stack_status,
+                        :stack_description
+                    )
+                """
+
+                operation = "insert"
+
+            else:
+
+                sql = """
+                    UPDATE resource_mapping
+                    SET stack_name = :stack_name,
+                        created_at = :created_at,
+                        stack_status = :stack_status,
+                        stack_description = :stack_description
+                    WHERE stateful_id = :stateful_id
+                """
+
+                operation = "update"
+
+            response = rds_data.execute_statement(
+                secretArn=SECRET_ARN,
+                resourceArn=CLUSTER_ARN,
+                database=DB_NAME,
+                sql=sql,
+                parameters=[
+                    {
+                        "name": "stateful_id",
+                        "value": {
+                            "stringValue": stateful_id
+                        }
+                    },
+                    {
+                        "name": "stack_name",
+                        "value": {
+                            "stringValue": aws_service
+                        }
+                    },
+                    {
+                        "name": "created_at",
+                        "value": {
+                            "stringValue": created_at
+                        }
+                    },
+                    {
+                        "name": "stack_status",
+                        "value": {
+                            "stringValue": normalized_status
+                        }
+                    },
+                    {
+                        "name": "stack_description",
+                        "value": {
+                            "stringValue":
+                                stack_description or "N/A"
+                        }
+                    }
+                ]
+            )
+
+            logger.info(
+                f"🧾 RDS response: {json.dumps(response)}"
+            )
+
+        else:
+
+            operation = "none"
+
+            logger.info(
+                "ℹ️ Skipping DB update "
+                "(waiting for finalUpdate flag and "
+                "non-terminal stack status)"
+            )
+
+        # ============================================================
+        # Final response
+        # ============================================================
+
+        return {
+            "status": "success",
+            "operation": operation,
+            "stateful_id": stateful_id,
+            "stack_name": aws_service,
+            "stack_status": normalized_status,
+            "stack_description": stack_description,
+            "region": target_region,
+            "environment": target_environment
+        }
+
+    except Exception as e:
+
+        logger.error(
+            f"❌ Failed to update/check DB: {e}",
+            exc_info=True
+        )
+
+        return {
+            "status": "error",
+            "message": str(e),
+            "stack_status": "UNKNOWN"
+        }
+# ============================================================
+# 🔹 GitHub helper functions
+# ============================================================
+
+def commit_to_github(path, content, message):
+    logger.info(f"📤 Committing to GitHub: {path}")
+
+    url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{path}"
+
+    sha = get_existing_github_file_sha(path)
+
+    encoded = base64.b64encode(content.encode()).decode()
+
+    payload = {
+        "message": message,
+        "content": encoded,
+        "branch": GITHUB_BRANCH,
+    }
+
+    # 🔴 REQUIRED ADDITION
+    if sha:
+        payload["sha"] = sha
+        logger.info("✏️ Updating existing GitHub file")
+    else:
+        logger.info("🆕 Creating new GitHub file")
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"token {GITHUB_TOKEN}",
+            "Content-Type": "application/json",
+            "User-Agent": "aws-lambda"
+        },
+        method="PUT",
+    )
+
+    with urllib.request.urlopen(req):
+        logger.info("✅ GitHub updated successfully")
+
+
+def get_existing_github_file_sha(path):
+    url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{path}?ref={GITHUB_BRANCH}"
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"token {GITHUB_TOKEN}",
+            "User-Agent": "aws-lambda"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read().decode())
+            return data.get("sha")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def verify_github_file(path):
+    url = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_BRANCH}/{path}"
+    with urllib.request.urlopen(url):
+        logger.info("✅ GitHub file accessible")
+
+
+# ---------------- Helper ----------------
+def extract_stack_info(event):
+    try:
+        if "stackInfo" in event:
+            stack_info = event["stackInfo"]
+            if isinstance(stack_info, str):
+                try:
+                    stack_info = json.loads(stack_info)
+                except Exception:
+                    pass
+        else:
+            stack_info = event
+
+        if isinstance(stack_info, dict) and "body" in stack_info:
+            body = stack_info["body"]
+            if isinstance(body, str):
+                try:
+                    body = json.loads(body)
+                except Exception:
+                    pass
+            if isinstance(body, dict):
+                return body
+
+        if isinstance(stack_info, dict):
+            return stack_info
+
+        if isinstance(event, str):
+            return json.loads(event)
+
+    except Exception as e:
+        logger.warning(f"⚠️ Could not fully parse stackInfo: {e}")
+
+    return {}
