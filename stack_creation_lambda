@@ -1,0 +1,294 @@
+import boto3
+import json
+import logging
+
+# ----------------- LOGGER SETUP -----------------
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+
+# ----------------- CONFIGURATION -----------------
+
+DEFAULT_REGION = "eu-central-1"
+
+# --------------------------------------------------
+# Environment -> Cross-account IAM Role mapping
+# --------------------------------------------------
+#
+# IMPORTANT:
+# Replace <PROD_ACCOUNT_ID> with your actual PROD
+# AWS account ID.
+#
+# When PPD is created later, add:
+#
+# "PPD": "arn:aws:iam::<PPD_ACCOUNT_ID>:role/InfraBotDeploymentRole"
+#
+# --------------------------------------------------
+
+ENVIRONMENT_ROLE_MAP = {
+    "PROD": "arn:aws:iam::616613568484:role/trust-policy-prod",
+    "PPD":"arn:aws:iam::841291678909:role/trust-policy-ppd"
+}
+
+
+# ----------------- MAIN HANDLER -----------------
+
+def lambda_handler(event, context):
+
+    logger.info("🔹 stack_creation_lambda triggered")
+    logger.info(f"📥 Incoming event: {json.dumps(event)}")
+
+    try:
+
+        # ---------------------------------------------------------
+        # Extract body
+        # ---------------------------------------------------------
+
+        body = event.get("body", {})
+
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except json.JSONDecodeError:
+                logger.error("❌ body is not valid JSON")
+
+                return _error_response(
+                    400,
+                    "Invalid event body JSON"
+                )
+
+        if not isinstance(body, dict):
+            logger.error("❌ Invalid body format")
+
+            return _error_response(
+                400,
+                "Invalid request body"
+            )
+
+        # ---------------------------------------------------------
+        # Extract deployment information
+        # ---------------------------------------------------------
+
+        yaml_input = body.get("yaml")
+        stack_name = body.get("stateful_id")
+
+        # Environment comes from JSON Conversion Lambda
+        environment = body.get("environment")
+
+        # Region comes from JSON Conversion Lambda
+        # If region is not provided, use eu-central-1
+        target_region = body.get(
+            "region",
+            DEFAULT_REGION
+        )
+
+        # ---------------------------------------------------------
+        # Validate required inputs
+        # ---------------------------------------------------------
+
+        if not yaml_input:
+            return _error_response(
+                400,
+                "Missing YAML in input"
+            )
+
+        if not stack_name:
+            return _error_response(
+                400,
+                "Missing stateful_id in input"
+            )
+
+        # ---------------------------------------------------------
+        # Environment validation
+        # ---------------------------------------------------------
+
+        if not environment:
+            return _error_response(
+                400,
+                "Missing environment in input. "
+                "Supported environments: PROD"
+            )
+
+        environment = str(environment).strip().upper()
+
+        logger.info(
+            f"🏢 Requested environment: {environment}"
+        )
+
+        # ---------------------------------------------------------
+        # Check whether environment is configured
+        # ---------------------------------------------------------
+
+        role_arn = ENVIRONMENT_ROLE_MAP.get(environment)
+
+        if not role_arn:
+            logger.error(
+                f"❌ Unsupported environment: {environment}"
+            )
+
+            return _error_response(
+                400,
+                f"Unsupported environment: {environment}. "
+                f"Supported environments: "
+                f"{', '.join(ENVIRONMENT_ROLE_MAP.keys())}"
+            )
+
+        logger.info(
+            f"🔐 Deployment role selected: {role_arn}"
+        )
+
+        # ---------------------------------------------------------
+        # Region validation
+        # ---------------------------------------------------------
+
+        if not target_region:
+            target_region = DEFAULT_REGION
+
+        target_region = str(target_region).strip()
+
+        available_regions = boto3.session.Session().get_available_regions(
+            "cloudformation"
+        )
+
+        if target_region not in available_regions:
+
+            logger.error(
+                f"❌ Invalid AWS region: {target_region}"
+            )
+
+            return _error_response(
+                400,
+                f"Invalid AWS region: {target_region}"
+            )
+
+        logger.info(
+            f"🌍 Target deployment region: {target_region}"
+        )
+
+        # ---------------------------------------------------------
+        # Assume cross-account deployment role
+        # ---------------------------------------------------------
+
+        logger.info(
+            f"🔑 Assuming deployment role for "
+            f"{environment}: {role_arn}"
+        )
+
+        sts_client = boto3.client("sts")
+
+        assumed_role = sts_client.assume_role(
+            RoleArn=role_arn,
+            RoleSessionName="InfraBotStackDeployment"
+        )
+
+        credentials = assumed_role["Credentials"]
+
+        logger.info(
+            f"✅ Successfully assumed deployment role "
+            f"for environment: {environment}"
+        )
+
+        # ---------------------------------------------------------
+        # Create CloudFormation client using assumed role
+        # ---------------------------------------------------------
+
+        cf_client = boto3.client(
+            "cloudformation",
+            region_name=target_region,
+            aws_access_key_id=credentials["AccessKeyId"],
+            aws_secret_access_key=credentials["SecretAccessKey"],
+            aws_session_token=credentials["SessionToken"]
+        )
+
+        logger.info(
+            f"☁️ CloudFormation client created for "
+            f"{environment} / {target_region}"
+        )
+
+        # ---------------------------------------------------------
+        # Create CloudFormation stack
+        # ---------------------------------------------------------
+
+        logger.info(
+            f"🚀 Creating CloudFormation stack: "
+            f"{stack_name}"
+        )
+
+        logger.info(
+            f"🏢 Environment: {environment}"
+        )
+
+        logger.info(
+            f"🌍 Region: {target_region}"
+        )
+
+        response = cf_client.create_stack(
+            StackName=stack_name,
+            TemplateBody=yaml_input,
+            Capabilities=[
+                "CAPABILITY_IAM",
+                "CAPABILITY_NAMED_IAM",
+                "CAPABILITY_AUTO_EXPAND"
+            ]
+        )
+
+        stack_id = response.get("StackId")
+
+        logger.info(
+            f"✅ Stack creation initiated successfully: "
+            f"{stack_name}"
+        )
+
+        logger.info(
+            f"🆔 CloudFormation StackId: {stack_id}"
+        )
+
+        # ---------------------------------------------------------
+        # Return success
+        # ---------------------------------------------------------
+
+        return {
+            "stackInfo": {
+                "statusCode": 200,
+                "body": json.dumps({
+                    "status": "STARTED",
+                    "stateful_id": stack_name,
+                    "environment": environment,
+                    "region": target_region,
+                    "stack_id": stack_id,
+                    "message": (
+                        f"Stack creation started: "
+                        f"{stack_name} "
+                        f"in {environment} / {target_region}"
+                    )
+                })
+            }
+        }
+
+    except Exception as e:
+
+        logger.error(
+            f"❌ Error in stack_creation_lambda: {str(e)}",
+            exc_info=True
+        )
+
+        return _error_response(
+            500,
+            str(e)
+        )
+
+
+# ----------------- HELPER FUNCTIONS -----------------
+
+def _error_response(status_code, message):
+
+    return {
+        "stackInfo": {
+            "statusCode": status_code,
+            "body": json.dumps({
+                "status": "ERROR",
+                "message": message
+            })
+        }
+    }
